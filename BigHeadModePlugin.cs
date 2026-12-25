@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text.Json.Serialization;
 using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
@@ -10,6 +11,7 @@ using CounterStrikeSharp.API.Core.Attributes.Registration;
 using CounterStrikeSharp.API.Modules.Admin;
 using CounterStrikeSharp.API.Modules.Commands;
 using CounterStrikeSharp.API.Modules.Memory;
+using CounterStrikeSharp.API.Modules.Memory.DynamicFunctions;
 using CounterStrikeSharp.API.Modules.Utils;
 using Microsoft.Extensions.Logging;
 
@@ -33,7 +35,6 @@ public class BigHeadModeConfig : BasePluginConfig
     public float MaxScale { get; set; } = 2.50f;
 
     // 平滑系数：Scale = BaseScale * ((Kills + KdSmoothing) / (Deaths + KdSmoothing)) ^ KdExponent
-    // 0杀0死 或 KD=1.0 时恒为 1.0x；8杀0死约 2.42x；0杀4死约 0.60x
     [JsonPropertyName("KdSmoothing")]
     public float KdSmoothing { get; set; } = 2.0f;
 
@@ -57,9 +58,9 @@ public class BigHeadModePlugin : BasePlugin, IPluginConfig<BigHeadModeConfig>
     private const string BigHeadScaleField = "m_flBigHeadScale";
 
     public override string ModuleName => "BigHeadMode";
-    public override string ModuleVersion => "1.0.1";
+    public override string ModuleVersion => "1.0.2";
     public override string ModuleAuthor => "Jasonlee155";
-    public override string ModuleDescription => "Force-enables Valve's official CS2 Big Head mutator with live K/D dynamic head scaling.";
+    public override string ModuleDescription => "Force-enables Valve's official CS2 Big Head mutator with native reset interception and live K/D scaling.";
 
     public BigHeadModeConfig Config { get; set; } = new();
 
@@ -67,13 +68,23 @@ public class BigHeadModePlugin : BasePlugin, IPluginConfig<BigHeadModeConfig>
     private bool _dynamicKdEnabled = true;
     private bool _schemaChecked;
     private bool _schemaSupported;
+
     private readonly Dictionary<int, float> _manualScaleOverrides = new();
+    private readonly Dictionary<IntPtr, float> _desiredPawnScales = new();
+
+    // CS2 服务端每帧都会调用原生 BigHeadScaleReset(CCSPlayerPawn*) 将非官方休闲服的 m_flBigHeadScale 重置回 1.0f；
+    // 这里同时使用原生函数 Post-Hook（保障帧内射线/Hitbox 同样生效）+ OnTick 帧末兜底（防止未来游戏更新改特征码后失效）。
+    private MemoryFunctionVoid<IntPtr>? _bigHeadResetFunc;
+    private Func<DynamicHook, HookResult>? _resetPostDelegate;
+    private bool _resetHookAttached;
+    private long _resetInterceptCount;
+    private int _tickCounter;
 
     public void OnConfigParsed(BigHeadModeConfig config)
     {
-        config.BaseScale = ClampFinite(config.BaseScale, 0.2f, 5.0f, 1.0f);
-        config.MinScale = ClampFinite(config.MinScale, 0.2f, 5.0f, 0.60f);
-        config.MaxScale = ClampFinite(config.MaxScale, config.MinScale, 5.0f, 2.50f);
+        config.BaseScale = ClampFinite(config.BaseScale, 0.2f, 10.0f, 1.0f);
+        config.MinScale = ClampFinite(config.MinScale, 0.2f, 10.0f, 0.60f);
+        config.MaxScale = ClampFinite(config.MaxScale, config.MinScale, 10.0f, 2.50f);
         config.KdSmoothing = ClampFinite(config.KdSmoothing, 0.5f, 20.0f, 2.0f);
         config.KdExponent = ClampFinite(config.KdExponent, 0.1f, 2.0f, 0.55f);
 
@@ -85,27 +96,39 @@ public class BigHeadModePlugin : BasePlugin, IPluginConfig<BigHeadModeConfig>
     public override void Load(bool hotReload)
     {
         RegisterListener<Listeners.OnMapStart>(OnMapStart);
+        RegisterListener<Listeners.OnMapEnd>(OnMapEnd);
         RegisterListener<Listeners.OnClientDisconnect>(OnClientDisconnect);
+        RegisterListener<Listeners.OnTick>(OnTick);
 
-        // 兼容局内直接 css_plugins load / reload，若当前已有载入地图则立即同步状态
         Server.NextFrame(() =>
         {
-            if (TryGetGameRules() == null || !EnsureSchemaSupported())
+            if (!EnsureSchemaSupported())
                 return;
 
-            ApplyGlobalMutatorState(_isEnabled);
-            if (_isEnabled)
+            TryAttachNativeResetHook();
+
+            if (TryGetGameRules() != null)
             {
-                RefreshAllAlivePlayers();
+                ApplyGlobalMutatorState(_isEnabled);
+                if (_isEnabled)
+                {
+                    RefreshAllAlivePlayers();
+                }
             }
         });
     }
 
     public override void Unload(bool hotReload)
     {
+        DetachNativeResetHook();
+
+        RemoveListener<Listeners.OnTick>(OnTick);
         RemoveListener<Listeners.OnMapStart>(OnMapStart);
+        RemoveListener<Listeners.OnMapEnd>(OnMapEnd);
         RemoveListener<Listeners.OnClientDisconnect>(OnClientDisconnect);
+
         _manualScaleOverrides.Clear();
+        _desiredPawnScales.Clear();
 
         try
         {
@@ -121,17 +144,147 @@ public class BigHeadModePlugin : BasePlugin, IPluginConfig<BigHeadModeConfig>
         }
     }
 
+    private void TryAttachNativeResetHook()
+    {
+        if (_resetHookAttached)
+            return;
+
+        try
+        {
+            int scaleOffset = Schema.GetSchemaOffset(PlayerPawnClass, BigHeadScaleField);
+            byte b0 = (byte)(scaleOffset & 0xFF);
+            byte b1 = (byte)((scaleOffset >> 8) & 0xFF);
+            byte b2 = (byte)((scaleOffset >> 16) & 0xFF);
+            byte b3 = (byte)((scaleOffset >> 24) & 0xFF);
+
+            string signature;
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            {
+                // 动态填入当前服务端 CCSPlayerPawn::m_flBigHeadScale 真实偏移（规避不同版本 0x3574 / 0x3540 偏移漂移）
+                signature =
+                    $"55 48 89 E5 41 57 41 56 41 55 41 54 53 48 89 FB 48 81 EC ? ? 00 00 E8 ? ? ? ? 48 85 C0 74 13 49 89 C4 48 89 C7 E8 ? ? ? ? 4C 89 E7 E8 ? ? ? ? F3 0F 10 0D ? ? ? ? 0F 2E 8B {b0:X2} {b1:X2} {b2:X2} {b3:X2}";
+            }
+            else
+            {
+                signature =
+                    "48 8B C4 57 48 81 EC 70 01 00 00 83 B9 ? ? 00 00 00 48 8B F9 0F 85 ? ? 00 00 48 89 58 08 48 89 70 18 E8 ? ? ? ? 48 8B D8 48 85 C0 74 10 48 8B C8 E8 ? ? ? ? 48 8B CB E8 ? ? ? ? F3 0F 10 87 ? ? 00 00 0F 2E 05 ? ? ? ? 7A";
+            }
+
+            var candidate = new MemoryFunctionVoid<IntPtr>(signature);
+            if (candidate.Handle == IntPtr.Zero && RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            {
+                // 宽泛通配兜底特征码
+                candidate = new MemoryFunctionVoid<IntPtr>(
+                    "55 48 89 E5 41 57 41 56 41 55 41 54 53 48 89 FB 48 81 EC ? ? 00 00 E8 ? ? ? ? 48 85 C0 74 13 49 89 C4 48 89 C7 E8 ? ? ? ? 4C 89 E7 E8 ? ? ? ? F3 0F 10 0D ? ? ? ? 0F 2E 8B ? ? 00 00");
+            }
+
+            if (candidate.Handle != IntPtr.Zero)
+            {
+                _bigHeadResetFunc = candidate;
+                _resetPostDelegate = OnBigHeadResetPost;
+                _bigHeadResetFunc.Hook(_resetPostDelegate, HookMode.Post);
+                _resetHookAttached = true;
+                Logger.LogInformation("[BigHeadMode] Attached native BigHeadScaleReset Post-Hook at 0x{Addr:X}.", candidate.Handle);
+            }
+            else
+            {
+                Logger.LogWarning("[BigHeadMode] Native BigHeadScaleReset signature not matched; falling back to OnTick enforcement.");
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "[BigHeadMode] Failed to attach native BigHeadScaleReset Post-Hook; falling back to OnTick enforcement.");
+        }
+    }
+
+    private void DetachNativeResetHook()
+    {
+        if (!_resetHookAttached || _bigHeadResetFunc == null || _resetPostDelegate == null)
+            return;
+
+        try
+        {
+            _bigHeadResetFunc.Unhook(_resetPostDelegate, HookMode.Post);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogWarning(ex, "[BigHeadMode] Failed to unhook BigHeadScaleReset cleanly.");
+        }
+        finally
+        {
+            _resetHookAttached = false;
+            _resetPostDelegate = null;
+            _bigHeadResetFunc = null;
+        }
+    }
+
+    private HookResult OnBigHeadResetPost(DynamicHook hook)
+    {
+        if (!_isEnabled || !_schemaSupported || _desiredPawnScales.Count == 0)
+            return HookResult.Continue;
+
+        IntPtr pawnPtr = hook.GetParam<IntPtr>(0);
+        if (pawnPtr == IntPtr.Zero || !_desiredPawnScales.TryGetValue(pawnPtr, out float targetScale))
+            return HookResult.Continue;
+
+        ref float currentScale = ref Schema.GetRef<float>(pawnPtr, PlayerPawnClass, BigHeadScaleField);
+        if (MathF.Abs(currentScale - targetScale) >= 0.005f)
+        {
+            currentScale = targetScale;
+            var pawn = new CCSPlayerPawn(pawnPtr);
+            if (pawn.IsValid)
+            {
+                Utilities.SetStateChanged(pawn, PlayerPawnClass, BigHeadScaleField);
+                _resetInterceptCount++;
+            }
+        }
+
+        return HookResult.Continue;
+    }
+
+    private void OnTick()
+    {
+        if (!_isEnabled || !_schemaSupported)
+            return;
+
+        _tickCounter++;
+
+        // 确保 GameRules 的大头变异器标志位始终在线（防止引擎或第三方竞技插件覆盖）
+        ApplyGlobalMutatorState(true);
+
+        // 若原生 Post-Hook 已挂载，每 32 tick 校验一次缓存；若未挂载则每 tick 在 GameFrame 末尾快照序列化前强制写回
+        if (_resetHookAttached && (_tickCounter & 31) != 0)
+            return;
+
+        int maxPlayers = Server.MaxPlayers;
+        for (int slot = 0; slot < maxPlayers; slot++)
+        {
+            var player = Utilities.GetPlayerFromSlot(slot);
+            if (!IsAliveValidPlayer(player))
+                continue;
+
+            ApplyCalculatedScale(player!);
+        }
+    }
+
     private void OnMapStart(string mapName)
     {
         _manualScaleOverrides.Clear();
+        _desiredPawnScales.Clear();
 
         Server.NextFrame(() =>
         {
             if (!EnsureSchemaSupported())
                 return;
 
+            TryAttachNativeResetHook();
             ApplyGlobalMutatorState(_isEnabled);
         });
+    }
+
+    private void OnMapEnd()
+    {
+        _desiredPawnScales.Clear();
     }
 
     private void OnClientDisconnect(int playerSlot)
@@ -142,6 +295,7 @@ public class BigHeadModePlugin : BasePlugin, IPluginConfig<BigHeadModeConfig>
     [GameEventHandler(HookMode.Post)]
     public HookResult OnRoundPrestart(EventRoundPrestart @event, GameEventInfo info)
     {
+        _desiredPawnScales.Clear();
         if (_isEnabled && EnsureSchemaSupported())
         {
             ApplyGlobalMutatorState(true);
@@ -215,6 +369,12 @@ public class BigHeadModePlugin : BasePlugin, IPluginConfig<BigHeadModeConfig>
     [GameEventHandler(HookMode.Post)]
     public HookResult OnPlayerDeath(EventPlayerDeath @event, GameEventInfo info)
     {
+        var victim = @event.Userid;
+        if (victim != null && victim.IsValid && victim.PlayerPawn.Value != null)
+        {
+            _desiredPawnScales.Remove(victim.PlayerPawn.Value.Handle);
+        }
+
         if (!_isEnabled || !_dynamicKdEnabled)
             return HookResult.Continue;
 
@@ -257,8 +417,20 @@ public class BigHeadModePlugin : BasePlugin, IPluginConfig<BigHeadModeConfig>
         if (action is "status" or "info")
         {
             int rawMutators = GetCurrentActiveMutators();
+            var sampleScales = Utilities.GetPlayers()
+                .Where(IsAliveValidPlayer)
+                .Take(5)
+                .Select(p =>
+                {
+                    float s = Schema.GetRef<float>(p.PlayerPawn.Value!.Handle, PlayerPawnClass, BigHeadScaleField);
+                    return $"{p.PlayerName}:{s:F2}x";
+                });
+            string sampleText = string.Join(", ", sampleScales);
+            if (string.IsNullOrEmpty(sampleText))
+                sampleText = "无存活玩家";
+
             Reply(caller, command,
-                $"状态: {(_isEnabled ? "已开启" : "已关闭")} | 动态KD缩放: {(_dynamicKdEnabled ? "开启" : "关闭")} | 范围: {Config.MinScale:F2}x ~ {Config.MaxScale:F2}x | ActiveMutators: 0x{rawMutators:X}");
+                $"状态:{(_isEnabled ? "开" : "关")} | KD缩放:{(_dynamicKdEnabled ? "开" : "关")} | 原生Hook:{(_resetHookAttached ? $"已挂载(拦截{_resetInterceptCount}次)" : "OnTick兜底")} | Mutators:0x{rawMutators:X} | 当前倍率:[{sampleText}]");
             return;
         }
 
@@ -290,6 +462,7 @@ public class BigHeadModePlugin : BasePlugin, IPluginConfig<BigHeadModeConfig>
         }
         else
         {
+            _desiredPawnScales.Clear();
             ResetAllAlivePlayersScale();
         }
 
@@ -387,7 +560,9 @@ public class BigHeadModePlugin : BasePlugin, IPluginConfig<BigHeadModeConfig>
             _manualScaleOverrides[player.Slot] = customScale;
             if (IsAliveValidPlayer(player))
             {
-                SetPawnBigHeadScale(player.PlayerPawn.Value!, customScale);
+                var pawn = player.PlayerPawn.Value!;
+                _desiredPawnScales[pawn.Handle] = customScale;
+                SetPawnBigHeadScale(pawn, customScale);
             }
         }
 
@@ -424,11 +599,11 @@ public class BigHeadModePlugin : BasePlugin, IPluginConfig<BigHeadModeConfig>
 
     private static CCSGameRules? TryGetGameRules()
     {
-        var proxy = Utilities.FindAllEntitiesByDesignerName<CCSGameRulesProxy>("cs_gamerules").FirstOrDefault();
-        if (proxy == null || !proxy.IsValid || proxy.GameRules == null || proxy.GameRules.Handle == IntPtr.Zero)
+        var rules = Utilities.GetGameRules();
+        if (rules == null || rules.Handle == IntPtr.Zero)
             return null;
 
-        return proxy.GameRules;
+        return rules;
     }
 
     private static int GetCurrentActiveMutators()
@@ -457,7 +632,6 @@ public class BigHeadModePlugin : BasePlugin, IPluginConfig<BigHeadModeConfig>
         activeMutators = updated;
 
         int mutatorOffset = Schema.GetSchemaOffset(GameRulesClass, ActiveMutatorsField);
-        // __m_pChainEntity 定义在基类 CGameRules 上，直接使用生成的 rules.__m_pChainEntity.Handle
         NativeAPI.SchemaNetworkStateChanged(
             rules.__m_pChainEntity.Handle,
             (uint)mutatorOffset,
@@ -467,6 +641,7 @@ public class BigHeadModePlugin : BasePlugin, IPluginConfig<BigHeadModeConfig>
 
     private void RefreshAllAlivePlayers()
     {
+        _desiredPawnScales.Clear();
         foreach (var player in Utilities.GetPlayers())
         {
             if (IsAliveValidPlayer(player))
@@ -490,7 +665,7 @@ public class BigHeadModePlugin : BasePlugin, IPluginConfig<BigHeadModeConfig>
     private void ApplyCalculatedScale(CCSPlayerController player)
     {
         var pawn = player.PlayerPawn.Value;
-        if (pawn == null || !pawn.IsValid)
+        if (pawn == null || !pawn.IsValid || pawn.Handle == IntPtr.Zero)
             return;
 
         float targetScale;
@@ -509,6 +684,7 @@ public class BigHeadModePlugin : BasePlugin, IPluginConfig<BigHeadModeConfig>
             targetScale = Config.BaseScale;
         }
 
+        _desiredPawnScales[pawn.Handle] = targetScale;
         SetPawnBigHeadScale(pawn, targetScale);
     }
 
