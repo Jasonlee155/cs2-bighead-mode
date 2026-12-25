@@ -53,12 +53,11 @@ public class BigHeadModePlugin : BasePlugin, IPluginConfig<BigHeadModeConfig>
     private const int BigHeadMutatorBit = 1 << 0;
     private const string GameRulesClass = "CCSGameRules";
     private const string ActiveMutatorsField = "m_nActiveMutators";
-    private const string ChainEntityField = "__m_pChainEntity";
     private const string PlayerPawnClass = "CCSPlayerPawn";
     private const string BigHeadScaleField = "m_flBigHeadScale";
 
     public override string ModuleName => "BigHeadMode";
-    public override string ModuleVersion => "1.0.0";
+    public override string ModuleVersion => "1.0.1";
     public override string ModuleAuthor => "Jasonlee155";
     public override string ModuleDescription => "Force-enables Valve's official CS2 Big Head mutator with live K/D dynamic head scaling.";
 
@@ -88,17 +87,18 @@ public class BigHeadModePlugin : BasePlugin, IPluginConfig<BigHeadModeConfig>
         RegisterListener<Listeners.OnMapStart>(OnMapStart);
         RegisterListener<Listeners.OnClientDisconnect>(OnClientDisconnect);
 
-        if (hotReload)
+        // 兼容局内直接 css_plugins load / reload，若当前已有载入地图则立即同步状态
+        Server.NextFrame(() =>
         {
-            Server.NextFrame(() =>
-            {
-                if (!EnsureSchemaSupported())
-                    return;
+            if (TryGetGameRules() == null || !EnsureSchemaSupported())
+                return;
 
-                ApplyGlobalMutatorState(_isEnabled);
+            ApplyGlobalMutatorState(_isEnabled);
+            if (_isEnabled)
+            {
                 RefreshAllAlivePlayers();
-            });
-        }
+            }
+        });
     }
 
     public override void Unload(bool hotReload)
@@ -109,7 +109,7 @@ public class BigHeadModePlugin : BasePlugin, IPluginConfig<BigHeadModeConfig>
 
         try
         {
-            if (_schemaSupported)
+            if (_schemaSupported && TryGetGameRules() != null)
             {
                 ResetAllAlivePlayersScale();
                 ApplyGlobalMutatorState(false);
@@ -125,7 +125,6 @@ public class BigHeadModePlugin : BasePlugin, IPluginConfig<BigHeadModeConfig>
     {
         _manualScaleOverrides.Clear();
 
-        // 地图刚加载时 cs_gamerules 可能尚未完成初始化，延迟到下一帧以及回合开始时同步
         Server.NextFrame(() =>
         {
             if (!EnsureSchemaSupported())
@@ -225,7 +224,6 @@ public class BigHeadModePlugin : BasePlugin, IPluginConfig<BigHeadModeConfig>
 
         int attackerSlot = attacker.Slot;
 
-        // 延迟一帧等待 ActionTrackingServices.MatchStats 完成击杀/死亡计数更新，实时放大/缩小击杀者的头
         Server.NextFrame(() =>
         {
             if (!_isEnabled || !_dynamicKdEnabled || !EnsureSchemaSupported())
@@ -406,14 +404,13 @@ public class BigHeadModePlugin : BasePlugin, IPluginConfig<BigHeadModeConfig>
         {
             bool hasMutators = Schema.IsSchemaFieldNetworked(GameRulesClass, ActiveMutatorsField);
             bool hasHeadScale = Schema.IsSchemaFieldNetworked(PlayerPawnClass, BigHeadScaleField);
-            int chainOffset = Schema.GetSchemaOffset(GameRulesClass, ChainEntityField);
 
-            _schemaSupported = hasMutators && hasHeadScale && chainOffset > 0;
+            _schemaSupported = hasMutators && hasHeadScale;
             if (!_schemaSupported)
             {
                 Logger.LogError(
-                    "[BigHeadMode] Schema check failed (m_nActiveMutators={HasMutators}, m_flBigHeadScale={HasHeadScale}, chainOffset={ChainOffset}).",
-                    hasMutators, hasHeadScale, chainOffset);
+                    "[BigHeadMode] Schema check failed (m_nActiveMutators={HasMutators}, m_flBigHeadScale={HasHeadScale}).",
+                    hasMutators, hasHeadScale);
             }
         }
         catch (Exception ex)
@@ -460,9 +457,9 @@ public class BigHeadModePlugin : BasePlugin, IPluginConfig<BigHeadModeConfig>
         activeMutators = updated;
 
         int mutatorOffset = Schema.GetSchemaOffset(GameRulesClass, ActiveMutatorsField);
-        int chainOffset = Schema.GetSchemaOffset(GameRulesClass, ChainEntityField);
+        // __m_pChainEntity 定义在基类 CGameRules 上，直接使用生成的 rules.__m_pChainEntity.Handle
         NativeAPI.SchemaNetworkStateChanged(
-            rules.Handle + chainOffset,
+            rules.__m_pChainEntity.Handle,
             (uint)mutatorOffset,
             uint.MaxValue,
             uint.MaxValue);
