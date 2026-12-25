@@ -21,11 +21,11 @@
 
 ## 安装与构建
 
-1. 安装 .NET 8 SDK 后在仓库根目录执行：
+1. 安装 .NET 10 SDK（CounterStrikeSharp `1.0.381` 目标框架为 `net10.0`）后在仓库根目录执行：
    ```bash
    dotnet build -c Release
    ```
-2. 将编译生成的 `bin/Release/net8.0/BigHeadMode.dll` 放入服务器目录：
+2. 将编译生成的 `bin/Release/net10.0/BigHeadMode.dll` 放入服务器目录：
    ```text
    game/csgo/addons/counterstrikesharp/plugins/BigHeadMode/BigHeadMode.dll
    ```
